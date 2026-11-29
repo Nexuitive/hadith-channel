@@ -32,6 +32,7 @@ import wave
 from pathlib import Path
 
 import numpy as np
+import fx
 import voice as vc
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, features
 
@@ -48,6 +49,9 @@ ENGINE = "edge"                        # "edge" (Microsoft free voices) or "koko
 EDGE_VOICE = "en-US-ChristopherNeural" # American, deep & commanding. Others: en-US-GuyNeural, en-US-AndrewMultilingualNeural, en-US-BrianMultilingualNeural
 EDGE_RATE = "+8%"                      # faster = more confident/energetic (was -5%)
 EDGE_PITCH = "+0Hz"
+AMBIENT = True                         # soft wind/hum bed under the voice (set False for voice only)
+SFX = True                             # subtle whoosh at scene changes
+EFFECTS = True                         # floating light particles + light rays + breathing glow
 PEXELS_KEY_ENV = "PEXELS_API_KEY"      # optional free key -> real cinematic video backgrounds
 W, H, FPS = 1080, 1920, 30
 API = "https://raw.githubusercontent.com/fawazahmed0/hadith-api/1/editions"
@@ -422,7 +426,7 @@ def build_layers(row, theme, matn, parts):
     for i, c in enumerate(parts["chunks"]):
         L[f"chunk{i}"] = eng_layer(c)
 
-    # takeaway
+    # takeaway (optional)
     t = new_layer()
     fl = load_font("Amiri-Bold.ttf", 54)
     draw_block(t, ["KEY LESSON"], fl, 70, (60, 560, W - 60, 640), acc)
@@ -430,7 +434,8 @@ def build_layers(row, theme, matn, parts):
     glass(t, (60, 740, W - 60, 1260), acc)
     font, lines, lh = fit_text(row["takeaway"], "Amiri-Bold.ttf", 860, 420, 92, 52)
     draw_block(t, lines, font, lh, (100, 760, W - 100, 1240), txt)
-    L["takeaway"] = t
+    if row.get("takeaway"):
+        L["takeaway"] = t
 
     # reference + call to action
     r = new_layer()
@@ -544,7 +549,7 @@ def make_script(row):
         hook=row["hook"],
         intro=None if narrative else f"The Prophet {PBUH} said:",
         chunks=chunk_text(row["simple"]),
-        takeaway="Remember this: " + row["takeaway"],
+        takeaway=("Remember this: " + row["takeaway"]) if row.get("takeaway") else None,
         ref=f"Source: {COLLECTION_LABEL[row['collection']]}, hadith number {vc.say_number(row['ref_number'])}. Follow for a new hadith, every day!",
     )
 
@@ -561,7 +566,9 @@ def segments_of(sc):
         segs.append(("intro", sc["intro"]))
     for i, c in enumerate(sc["chunks"]):
         segs.append((f"chunk{i}", c))
-    segs += [("takeaway", sc["takeaway"]), ("reference", sc["ref"])]
+    if sc["takeaway"]:
+        segs.append(("takeaway", sc["takeaway"]))
+    segs.append(("reference", sc["ref"]))
     return segs
 
 
@@ -647,9 +654,9 @@ def make_video(row, outdir, no_voice=False):
 
     # 1) exact text from the database + safety check
     en, ar_full = fetch_hadith(coll, row["api_number"])
-    if row["check"].lower() not in en.lower():
+    if row.get("check") and row["check"].lower() not in en.lower():
         raise RuntimeError(f"SAFETY CHECK FAILED for id {idx}: database text does not contain '{row['check']}'. Video NOT made.")
-    matn = arabic_matn(ar_full)
+    matn = arabic_matn(ar_full) if str(row.get("arabic", "1")) != "0" else None
 
     narrator = row["narrator"]
     sc = make_script(row)
@@ -685,7 +692,8 @@ def make_video(row, outdir, no_voice=False):
         for i, c in enumerate(chunks):
             T[f"chunk{i}"] = add(synth(c, work, f"c{i}", no_voice)); add(silence(0.15))
         add(silence(0.1))
-        T["takeaway"] = add(synth(sc["takeaway"], work, "take", no_voice)); add(silence(0.3))
+        if sc["takeaway"]:
+            T["takeaway"] = add(synth(sc["takeaway"], work, "take", no_voice)); add(silence(0.3))
         T["reference"] = add(synth(sc["ref"], work, "ref", no_voice)); add(silence(0.8))
         total = t
         audio = np.concatenate(pieces)
@@ -717,7 +725,8 @@ def make_video(row, outdir, no_voice=False):
     for i in range(len(chunks)):
         a, b = T[f"chunk{i}"]
         vis.append((f"chunk{i}", a - 0.1, b + 0.3))
-    vis.append(("takeaway", T["takeaway"][0] - 0.15, T["takeaway"][1] + 0.5))
+    if "takeaway" in T:
+        vis.append(("takeaway", T["takeaway"][0] - 0.15, T["takeaway"][1] + 0.5))
     vis.append(("reference", T["reference"][0] - 0.15, total))
 
     # bar (progress)
@@ -725,6 +734,7 @@ def make_video(row, outdir, no_voice=False):
     bar_path = work / "bar.png"
     bar.save(bar_path)
 
+    glow = ",eq=brightness='0.03*sin(2*PI*t/6)':eval=frame" if EFFECTS else ""
     stock = fetch_stock_bg(idx)
     if stock:
         shade = bg.convert("RGBA")
@@ -732,47 +742,69 @@ def make_video(row, outdir, no_voice=False):
         layers["shade"] = shade
         vis.insert(0, ("shade", 0.0, total))
         inputs = [str(stock)]
-        filt = [f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps={FPS},eq=brightness=-0.10:saturation=0.9,format=yuv420p[bg]"]
+        filt = [f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps={FPS},eq=brightness=-0.10:saturation=0.9,format=yuv420p{glow}[bg]"]
     else:
         inputs = [str(bg_path)]
-        filt = [f"[0:v]scale=w='trunc({W}*(1+0.06*t/{total:.2f})/2)*2':h='trunc({H}*(1+0.06*t/{total:.2f})/2)*2':eval=frame,crop={W}:{H},format=yuv420p[bg]"]
+        filt = [f"[0:v]scale=w='trunc({W}*(1+0.06*t/{total:.2f})/2)*2':h='trunc({H}*(1+0.06*t/{total:.2f})/2)*2':eval=frame,crop={W}:{H},format=yuv420p{glow}[bg]"]
     prev = "bg"
     n = 0
     rise = ("hook", "intro", "takeaway", "reference")
-    for name, s, e in vis:
+
+    def add_layer(name, s0, e0):
+        nonlocal prev, n
         img, x, y = crop_layer(layers[name])
         p = work / f"L_{name}.png"
         img.save(p)
         inputs.append(str(p))
         n += 1
-        d_in = 0.30 if s > 0.05 else 0.01
-        filt.append(f"[{n}:v]format=rgba,fade=t=in:st={max(s, 0):.2f}:d={d_in}:alpha=1,fade=t=out:st={max(e - 0.30, 0):.2f}:d=0.30:alpha=1[L{n}]")
+        d_in = 0.30 if s0 > 0.05 else 0.01
+        filt.append(f"[{n}:v]format=rgba,fade=t=in:st={max(s0, 0):.2f}:d={d_in}:alpha=1,fade=t=out:st={max(e0 - 0.30, 0):.2f}:d=0.30:alpha=1[L{n}]")
         if name.startswith("chunk") or name in rise:
-            ypos = f"'{y}+36*max(0,1-(t-{max(s, 0):.2f})/0.5)'"
+            ypos = f"'{y}+36*max(0,1-(t-{max(s0, 0):.2f})/0.5)'"
         else:
             ypos = str(y)
         filt.append(f"[{prev}][L{n}]overlay={x}:{ypos}:format=auto[o{n}]")
         prev = f"o{n}"
+
+    def add_fx():
+        """Floating light particles (2 depth layers) + swaying light rays."""
+        nonlocal prev, n
+        acc = theme["accent"]
+        rp, pa, pb = work / "fx_rays.png", work / "fx_pa.png", work / "fx_pb.png"
+        fx.make_rays(acc).save(rp)
+        fx.make_particles(acc, idx * 7 + 1, 75, 2, 6, 150).save(pa)
+        fx.make_particles(acc, idx * 7 + 2, 24, 5, 11, 105).save(pb)
+        for path, xe, ye in ((rp, "'-110+70*sin(t/2.4)'", "0"),
+                             (pa, "0", f"'-mod(t*42,{H})'"),
+                             (pb, "0", f"'-mod(t*95,{H})'")):
+            inputs.append(str(path))
+            n += 1
+            filt.append(f"[{n}:v]format=rgba[F{n}]")
+            filt.append(f"[{prev}][F{n}]overlay=x={xe}:y={ye}:format=auto[o{n}]")
+            prev = f"o{n}"
+
+    for name, s0, e0 in [v for v in vis if v[0] == "shade"]:
+        add_layer(name, s0, e0)
+    if EFFECTS:
+        add_fx()
+    for name, s0, e0 in [v for v in vis if v[0] != "shade"]:
+        add_layer(name, s0, e0)
     inputs.append(str(bar_path))
     n += 1
     filt.append(f"[{n}:v]format=rgba[Lb]")
     filt.append(f"[{prev}][Lb]overlay=x='-w+w*t/{total:.2f}':y={H - 14}:format=auto[vout]")
 
-    music = ROOT / "assets" / "music.mp3"
+    sfx_times = [T["hook"][0], first, T["reference"][0]] + ([T["takeaway"][0]] if "takeaway" in T else [])
+    final_audio = fx.mix_audio(voice_wav, total, sfx_times, work / "final_audio.wav",
+                               music_path=ROOT / "assets" / "music.mp3", ambient=AMBIENT, sfx=SFX)
     cmd = ["ffmpeg", "-y", "-loglevel", "error"]
     for k, p in enumerate(inputs):
         if k == 0 and stock:
             cmd += ["-stream_loop", "-1", "-t", f"{total:.2f}", "-i", p]
         else:
             cmd += ["-framerate", str(FPS), "-loop", "1", "-t", f"{total:.2f}", "-i", p]
-    cmd += ["-i", str(voice_wav)]
-    a_idx = len(inputs)
-    if music.exists():
-        cmd += ["-stream_loop", "-1", "-i", str(music)]
-        filt.append(f"[{a_idx}:a]volume=1.0[va];[{a_idx + 1}:a]volume=0.10,atrim=0:{total:.2f}[ma];[va][ma]amix=inputs=2:duration=first:dropout_transition=0[aout]")
-        amap = "[aout]"
-    else:
-        amap = f"{a_idx}:a"
+    cmd += ["-i", str(final_audio)]
+    amap = f"{len(inputs)}:a"
     video = outdir / "video.mp4"
     cmd += ["-filter_complex", ";".join(filt), "-map", "[vout]", "-map", amap,
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p", "-r", str(FPS),
@@ -795,7 +827,7 @@ def make_video(row, outdir, no_voice=False):
         f"\u201c{row['simple']}\u201d\n\n"
         f"\U0001F4D6 Source: {coll_label}, Hadith {row['ref_number']}\n"
         f"Narrated by {narrator} (RA)\n\n"
-        f"\u2728 Lesson: {row['takeaway']}\n\n"
+        + (f"\u2728 Lesson: {row['takeaway']}\n\n" if row.get("takeaway") else "") +
         f"Follow for a new authentic hadith every day (Sahih al-Bukhari & Sahih Muslim only).\n\n"
         f"{tags}\n"
     )
@@ -822,7 +854,8 @@ def write_scripts(rows):
                 lines.append(f"  {n}. {speech_text(sc[key])}"); n += 1
         for c in sc["chunks"]:
             lines.append(f"  {n}. {speech_text(c)}"); n += 1
-        lines.append(f"  {n}. {speech_text(sc['takeaway'])}"); n += 1
+        if sc['takeaway']:
+            lines.append(f"  {n}. {speech_text(sc['takeaway'])}"); n += 1
         lines.append(f"  {n}. {speech_text(sc['ref'])}")
         lines.append("")
         lines.append("DATABASE ENGLISH (for checking): " + re.sub(r"\s+", " ", en)[:600])
@@ -844,6 +877,7 @@ def main():
     ap.add_argument("--no-voice", action="store_true", help="silent test render")
     ap.add_argument("--dry", action="store_true", help="do not advance state.json")
     ap.add_argument("--script", action="store_true", help="only print/write the scripts (no video)")
+    ap.add_argument("--auto", action="store_true", help="walk through the WHOLE Bukhari + Muslim automatically (see autoqueue.py)")
     a = ap.parse_args()
 
     for tool in ("ffmpeg",):
@@ -856,7 +890,19 @@ def main():
         return
     state = json.loads(STATE.read_text()) if STATE.exists() else {"next": 0}
 
-    if a.id:
+    new_auto_state = None
+    manual_used = 0
+    if a.auto:
+        import autoqueue
+        todo, new_auto_state = autoqueue.next_rows(a.count)
+        if len(todo) < a.count:
+            log("AI helper unavailable/skipped some -> filling with hand-checked hadith from queue.csv")
+            extra = [rows[(state["next"] + i) % len(rows)] for i in range(a.count - len(todo))]
+            todo += extra
+            manual_used = len(extra)
+        if not todo:
+            sys.exit("auto queue produced no hadith today")
+    elif a.id:
         todo = [r for r in rows if int(r["id"]) == a.id]
         if not todo:
             sys.exit(f"id {a.id} not found in queue.csv")
@@ -871,7 +917,12 @@ def main():
         log(f"[{n}/{len(todo)}] id {row['id']}: {COLLECTION_LABEL[row['collection']]} {row['ref_number']} - {row['hook']}")
         made.append(make_video(row, outdir, a.no_voice))
 
-    if not a.id and not a.dry:
+    if a.auto and not a.dry:
+        autoqueue.save_state(new_auto_state)
+        if manual_used:
+            state["next"] = (state["next"] + manual_used) % len(rows)
+            STATE.write_text(json.dumps(state))
+    elif not a.id and not a.dry:
         state["next"] = (state["next"] + len(todo)) % len(rows)
         STATE.write_text(json.dumps(state))
     log("\nDone. Videos are in:", OUT / today)

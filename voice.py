@@ -56,7 +56,7 @@ DIGITS = {"0": "zero", "1": "one", "2": "two", "3": "three", "4": "four",
 
 def say_number(n):
     """Hadith numbers are read digit by digit: 6114 -> six, one, one, four."""
-    return ", ".join(DIGITS[c] for c in str(n))
+    return ", ".join(DIGITS.get(c, c.upper()) for c in str(n))
 
 
 # ------------------------------------------------------------------ Kokoro
