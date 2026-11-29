@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 QUEUE = ROOT / "queue.csv"
 
 # ------------------------------------------------------------------ settings
-CHANNEL_NAME = "Daily Hadith"          # <- change to your page name
+CHANNEL_NAME = "Pearls of the Prophet \uFDFA"   # <- your page name
 ENGINE = "edge"                        # "edge" (Microsoft free voices) or "kokoro" (offline). The other one is the backup.
 EDGE_VOICE = "en-US-ChristopherNeural" # American, deep & commanding. Others: en-US-GuyNeural, en-US-AndrewMultilingualNeural, en-US-BrianMultilingualNeural
 EDGE_RATE = "+8%"                      # faster = more confident/energetic (was -5%)
@@ -394,7 +394,8 @@ def build_layers(row, theme, matn, parts):
 
     # brand (always visible) - top, below the app's top bar
     b = new_layer()
-    draw_block(b, [CHANNEL_NAME.upper()], load_font("Amiri-Bold.ttf", 58), 70, (SAFE_L, SAFE_TOP, SAFE_R, SAFE_TOP + 80), acc)
+    font, lines, lh = fit_text(CHANNEL_NAME.upper(), "Amiri-Bold.ttf", SAFE_R - SAFE_L, 80, 58, 34, gap=1.2)
+    draw_block(b, lines[:1], font, 70, (SAFE_L, SAFE_TOP, SAFE_R, SAFE_TOP + 80), acc)
     ornament(b, CX, SAFE_TOP + 112, acc, 16)
     draw_block(b, [f"{coll}  \u2022  Hadith {row['ref_number']}"], load_font("Amiri-Regular.ttf", 38), 50,
                (SAFE_L, SAFE_TOP + 140, SAFE_R, SAFE_TOP + 190), tuple(int(c * 0.85) for c in txt), shadow=False)
