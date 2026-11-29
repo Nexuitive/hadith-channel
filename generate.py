@@ -20,16 +20,19 @@ import asyncio
 import csv
 import datetime
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 import wave
 from pathlib import Path
 
 import numpy as np
+import voice as vc
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, features
 
 ROOT = Path(__file__).resolve().parent
@@ -41,8 +44,11 @@ QUEUE = ROOT / "queue.csv"
 
 # ------------------------------------------------------------------ settings
 CHANNEL_NAME = "Daily Hadith"          # <- change to your page name
-VOICE = "en-GB-RyanNeural"             # other good ones: en-US-GuyNeural, en-US-AndrewNeural
-VOICE_RATE = "-6%"                     # slightly slower = calmer
+ENGINE = "edge"                        # "edge" (Microsoft free voices) or "kokoro" (offline). The other one is the backup.
+EDGE_VOICE = "hi-IN-MadhurNeural"      # the Hindi voice you chose (reads English + names well)
+EDGE_RATE = "-5%"
+EDGE_PITCH = "+0Hz"
+PEXELS_KEY_ENV = "PEXELS_API_KEY"      # optional free key -> real cinematic video backgrounds
 W, H, FPS = 1080, 1920, 30
 API = "https://raw.githubusercontent.com/fawazahmed0/hadith-api/1/editions"
 FONT_URLS = {
@@ -50,6 +56,8 @@ FONT_URLS = {
     "Amiri-Bold.ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Bold.ttf",
 }
 COLLECTION_LABEL = {"bukhari": "Sahih al-Bukhari", "muslim": "Sahih Muslim"}
+RADI_DEVANAGARI = {"him": "रज़ियल्लाहु अन्हु", "her": "रज़ियल्लाहु अन्हा", "both": "रज़ियल्लाहु अन्हुमा"}
+RADI_LATIN = {"him": "Radiyallahu anhu", "her": "Radiyallahu anha", "both": "Radiyallahu anhuma"}
 FEMALE = {"Aisha"}
 BOTH = {"Abdullah ibn Umar", "Abdullah ibn Abbas"}
 PBUH = "\uFDFA"
@@ -133,7 +141,7 @@ def arabic_matn(full):
 def speech_text(s):
     s = s.replace(" " + PBUH, ", peace be upon him,").replace(PBUH, "peace be upon him")
     s = re.sub(r",\s*([:.,;!?])", r"\1", s)
-    return s
+    return re.sub(r",\s*$", "", s)
 
 
 def chunk_text(t, max_words=17):
@@ -317,6 +325,42 @@ def make_bg(theme):
     return img.convert("RGB")
 
 
+STOCK_QUERIES = ["sunrise clouds sky", "desert sand dunes", "ocean waves aerial", "misty forest sunlight",
+                 "night sky stars", "mountains fog timelapse", "calm lake reflection", "clouds timelapse"]
+
+
+def fetch_stock_bg(idx):
+    """Optional: real cinematic nature video from Pexels (free key). Returns a path or None."""
+    key = os.environ.get(PEXELS_KEY_ENV, "").strip()
+    if not key:
+        return None
+    CACHE.mkdir(exist_ok=True)
+    dest = CACHE / f"stock_{idx}.mp4"
+    if dest.exists() and dest.stat().st_size > 100000:
+        return dest
+    try:
+        q = STOCK_QUERIES[(idx - 1) % len(STOCK_QUERIES)]
+        url = "https://api.pexels.com/videos/search?" + urllib.parse.urlencode(
+            {"query": q, "orientation": "portrait", "size": "medium", "per_page": 15})
+        req = urllib.request.Request(url, headers={"Authorization": key, "User-Agent": "hadith-channel/1.0"})
+        data = json.loads(urllib.request.urlopen(req, timeout=60).read().decode("utf-8"))
+        vids = data.get("videos", [])
+        if not vids:
+            return None
+        k = (idx * 3) % len(vids)
+        for v in vids[k:] + vids[:k]:
+            files = [f for f in v.get("video_files", [])
+                     if f.get("file_type") == "video/mp4" and 700 <= (f.get("width") or 0) <= 1500 and (f.get("height") or 0) >= 1100]
+            if not files:
+                continue
+            f = min(files, key=lambda f: abs(f["height"] - 1920))
+            dest.write_bytes(http_get(f["link"]))
+            return dest
+    except Exception as e:  # noqa: BLE001
+        log("  (stock video not available, using the designed background):", str(e)[:150])
+    return None
+
+
 # ------------------------------------------------------------------ layers
 def build_layers(row, theme, matn, parts):
     """Returns dict of RGBA layers. parts = dict(chunks=[...], intro=str)."""
@@ -348,21 +392,17 @@ def build_layers(row, theme, matn, parts):
         font, lines, lh = fit_text(matn, "Amiri-Regular.ttf", 880, 470, 92, 40, arabic=True)
         draw_block(ab, lines, font, lh, (100, 310, W - 100, 820), arc, arabic=True)
         L["arabic"] = ab
-    nb = new_layer()
-    ny = 872 if has_ar else 380
-    fn = load_font("Amiri-Regular.ttf", 44)
-    draw_block(nb, [f"Narrated by {row['narrator']} (RA)"], fn, 60, (60, ny, W - 60, ny + 60), acc, shadow=False)
-    L["narrator"] = nb
 
     # English area
-    ey0, ey1 = (950, 1580) if has_ar else (460, 1400)
+    ey0, ey1 = (920, 1580) if has_ar else (460, 1400)
     def eng_layer(text, max_size=78, min_size=44):
         el = new_layer()
         glass(el, (60, ey0, W - 60, ey1), acc)
         font, lines, lh = fit_text(text, "Amiri-Regular.ttf", 860, (ey1 - ey0) - 90, max_size, min_size)
         draw_block(el, lines, font, lh, (100, ey0 + 20, W - 100, ey1 - 20), txt)
         return el
-    L["intro"] = eng_layer(parts["intro"], 70, 44)
+    if parts["intro"]:
+        L["intro"] = eng_layer(parts["intro"], 70, 44)
     for i, c in enumerate(parts["chunks"]):
         L[f"chunk{i}"] = eng_layer(c)
 
@@ -415,17 +455,26 @@ def silence(sec):
 
 async def _tts(text, out):
     import edge_tts
-    await edge_tts.Communicate(text, VOICE, rate=VOICE_RATE).save(str(out))
+    await edge_tts.Communicate(text, EDGE_VOICE, rate=EDGE_RATE, pitch=EDGE_PITCH).save(str(out))
 
 
-def synth(text, work, name, no_voice):
-    """Returns int16 samples at 44.1kHz for the spoken text."""
-    text = speech_text(text)
-    if no_voice:
-        secs = max(1.2, len(text.split()) / 2.7)
-        return silence(secs)
-    mp3 = work / f"{name}.mp3"
+def _to_44k(raw_wav, out_wav):
+    run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(raw_wav), "-ar", str(SR), "-ac", "1", "-sample_fmt", "s16", str(out_wav)])
+
+
+def synth_kokoro(text, work, name):
+    samples, sr = vc.kokoro_synth(text)
+    pcm = (np.clip(samples, -1, 1) * 32767).astype(np.int16)
+    raw = work / f"{name}_raw.wav"
+    with wave.open(str(raw), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr); w.writeframes(pcm.tobytes())
     wav = work / f"{name}.wav"
+    _to_44k(raw, wav)
+    return wav_samples(wav)[0]
+
+
+def synth_edge(text, work, name):
+    mp3 = work / f"{name}.mp3"
     last = None
     for i in range(4):
         try:
@@ -436,15 +485,58 @@ def synth(text, work, name, no_voice):
             last = e
             time.sleep(3 * (i + 1))
     else:
-        raise RuntimeError(f"Voice generation failed ({last}). Try again, or run with --no-voice to test.")
-    run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(mp3), "-ar", str(SR), "-ac", "1", "-sample_fmt", "s16", str(wav)])
-    s, sr = wav_samples(wav)
-    assert sr == SR
-    return s
+        raise RuntimeError(f"Edge voice failed ({last})")
+    wav = work / f"{name}.wav"
+    _to_44k(mp3, wav)
+    return wav_samples(wav)[0]
+
+
+_cur_engine = None
+
+
+def _radi_text(text, engine):
+    """[[RADI:him]] -> 'Radiyallahu anhu' (spoken in Devanagari for the Hindi voice so it is read correctly)."""
+    use_dev = engine == "edge" and EDGE_VOICE.startswith("hi-")
+    table = RADI_DEVANAGARI if use_dev else RADI_LATIN
+    return re.sub(r"\[\[RADI:(\w+)\]\]", lambda m: table[m.group(1)], text)
+
+
+def synth(text, work, name, no_voice):
+    """Returns int16 samples at 44.1kHz. One engine per video; backup engine only if the very first line fails."""
+    global _cur_engine
+    if _cur_engine is None:
+        _cur_engine = ENGINE
+    text = speech_text(text)
+    if no_voice:
+        return silence(max(1.2, len(re.sub(r"\[\[RADI:\w+\]\]", "radiyallahu anhu", text).split()) / 2.7))
+    fn = {"edge": synth_edge, "kokoro": synth_kokoro}
+    try:
+        return fn[_cur_engine](_radi_text(text, _cur_engine), work, name)
+    except Exception as e:  # noqa: BLE001
+        if name != "hook":
+            raise
+        alt = "kokoro" if _cur_engine == "edge" else "edge"
+        log(f"  {_cur_engine} voice failed ({str(e)[:120]}), using {alt} for this video")
+        _cur_engine = alt
+        return fn[alt](_radi_text(text, alt), work, name)
+
+
+def make_script(row):
+    """Everything the voice says, in order. (Narrator name appears only on the end card, not at the start.)"""
+    narrative = row.get("narrative", "") == "1"
+    return dict(
+        hook=row["hook"],
+        intro=None if narrative else f"The Prophet {PBUH} said:",
+        chunks=chunk_text(row["simple"]),
+        takeaway="The lesson: " + row["takeaway"],
+        ref=f"Reference: {COLLECTION_LABEL[row['collection']]}, hadith number {vc.say_number(row['ref_number'])}. Follow for a new hadith every day.",
+    )
 
 
 # ------------------------------------------------------------------ one video
 def make_video(row, outdir, no_voice=False):
+    global _cur_engine
+    _cur_engine = None
     idx = int(row["id"])
     theme = THEMES[(idx - 1) % len(THEMES)]
     coll = row["collection"]
@@ -458,13 +550,9 @@ def make_video(row, outdir, no_voice=False):
     matn = arabic_matn(ar_full)
 
     narrator = row["narrator"]
-    rad = "may Allah be pleased with her" if narrator in FEMALE else (
-        "may Allah be pleased with them both" if narrator in BOTH else "may Allah be pleased with him")
-    narrative = row.get("narrative", "") == "1"
-    intro_speech = f"Narrated {narrator}, {rad}." + ("" if narrative else f" The Prophet {PBUH} said:")
-    intro_show = f"Narrated by {narrator} (RA)" if narrative else f"The Prophet {PBUH} said:"
-    chunks = chunk_text(row["simple"])
-    parts = dict(intro=intro_show, chunks=chunks)
+    sc = make_script(row)
+    chunks = sc["chunks"]
+    parts = dict(intro=sc["intro"], chunks=chunks)
 
     # 2) voice + timeline
     pieces, t, T = [], 0.0, {}
@@ -477,19 +565,23 @@ def make_video(row, outdir, no_voice=False):
         return t0, t
 
     add(silence(0.5))
-    T["hook"] = add(synth(row["hook"], work, "hook", no_voice)); add(silence(0.55))
-    T["intro"] = add(synth(intro_speech, work, "intro", no_voice)); add(silence(0.35))
+    T["hook"] = add(synth(sc["hook"], work, "hook", no_voice)); add(silence(0.55))
+    if sc["intro"]:
+        T["intro"] = add(synth(sc["intro"], work, "intro", no_voice)); add(silence(0.35))
     for i, c in enumerate(chunks):
         T[f"chunk{i}"] = add(synth(c, work, f"c{i}", no_voice)); add(silence(0.35))
     add(silence(0.25))
-    T["takeaway"] = add(synth("The lesson: " + row["takeaway"], work, "take", no_voice)); add(silence(0.5))
-    ref_say = f"Reference: {COLLECTION_LABEL[coll]}, hadith number {row['ref_number']}. Follow for a new hadith every day."
-    T["reference"] = add(synth(ref_say, work, "ref", no_voice)); add(silence(0.9))
+    T["takeaway"] = add(synth(sc["takeaway"], work, "take", no_voice)); add(silence(0.5))
+    T["reference"] = add(synth(sc["ref"], work, "ref", no_voice)); add(silence(0.9))
     total = t
     audio = np.concatenate(pieces)
     voice_wav = work / "voice.wav"
     with wave.open(str(voice_wav), "wb") as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR); w.writeframes(audio.tobytes())
+    if not no_voice:
+        mastered = work / "voice_master.wav"
+        vc.master(voice_wav, mastered)
+        voice_wav = mastered
 
     # 3) visuals
     layers = build_layers(row, theme, matn, parts)
@@ -502,11 +594,12 @@ def make_video(row, outdir, no_voice=False):
     vis = []
     vis.append(("brand", 0.0, total))
     vis.append(("hook", 0.15, T["hook"][1] + 0.45))
-    body_start, body_end = T["intro"][0] - 0.1, T[last_chunk][1] + 0.5
+    first = T["intro"][0] if "intro" in T else T["chunk0"][0]
+    body_start, body_end = first - 0.1, T[last_chunk][1] + 0.5
     if "arabic" in layers:
         vis.append(("arabic", body_start, body_end))
-    vis.append(("narrator", body_start, body_end))
-    vis.append(("intro", T["intro"][0] - 0.1, T["intro"][1] + 0.3))
+    if "intro" in T:
+        vis.append(("intro", T["intro"][0] - 0.1, T["intro"][1] + 0.3))
     for i in range(len(chunks)):
         a, b = T[f"chunk{i}"]
         vis.append((f"chunk{i}", a - 0.1, b + 0.3))
@@ -518,12 +611,20 @@ def make_video(row, outdir, no_voice=False):
     bar_path = work / "bar.png"
     bar.save(bar_path)
 
-    inputs = [str(bg_path)]
-    filt = []
-    zoom = f"[0:v]scale=w='trunc({W}*(1+0.06*t/{total:.2f})/2)*2':h='trunc({H}*(1+0.06*t/{total:.2f})/2)*2':eval=frame,crop={W}:{H},format=yuv420p[bg]"
-    filt.append(zoom)
+    stock = fetch_stock_bg(idx)
+    if stock:
+        shade = bg.convert("RGBA")
+        shade.putalpha(150)
+        layers["shade"] = shade
+        vis.insert(0, ("shade", 0.0, total))
+        inputs = [str(stock)]
+        filt = [f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps={FPS},eq=brightness=-0.10:saturation=0.9,format=yuv420p[bg]"]
+    else:
+        inputs = [str(bg_path)]
+        filt = [f"[0:v]scale=w='trunc({W}*(1+0.06*t/{total:.2f})/2)*2':h='trunc({H}*(1+0.06*t/{total:.2f})/2)*2':eval=frame,crop={W}:{H},format=yuv420p[bg]"]
     prev = "bg"
     n = 0
+    rise = ("hook", "intro", "takeaway", "reference")
     for name, s, e in vis:
         img, x, y = crop_layer(layers[name])
         p = work / f"L_{name}.png"
@@ -532,7 +633,11 @@ def make_video(row, outdir, no_voice=False):
         n += 1
         d_in = 0.30 if s > 0.05 else 0.01
         filt.append(f"[{n}:v]format=rgba,fade=t=in:st={max(s, 0):.2f}:d={d_in}:alpha=1,fade=t=out:st={max(e - 0.30, 0):.2f}:d=0.30:alpha=1[L{n}]")
-        filt.append(f"[{prev}][L{n}]overlay={x}:{y}:format=auto[o{n}]")
+        if name.startswith("chunk") or name in rise:
+            ypos = f"'{y}+36*max(0,1-(t-{max(s, 0):.2f})/0.5)'"
+        else:
+            ypos = str(y)
+        filt.append(f"[{prev}][L{n}]overlay={x}:{ypos}:format=auto[o{n}]")
         prev = f"o{n}"
     inputs.append(str(bar_path))
     n += 1
@@ -542,7 +647,10 @@ def make_video(row, outdir, no_voice=False):
     music = ROOT / "assets" / "music.mp3"
     cmd = ["ffmpeg", "-y", "-loglevel", "error"]
     for k, p in enumerate(inputs):
-        cmd += ["-framerate", str(FPS), "-loop", "1", "-t", f"{total:.2f}", "-i", p]
+        if k == 0 and stock:
+            cmd += ["-stream_loop", "-1", "-t", f"{total:.2f}", "-i", p]
+        else:
+            cmd += ["-framerate", str(FPS), "-loop", "1", "-t", f"{total:.2f}", "-i", p]
     cmd += ["-i", str(voice_wav)]
     a_idx = len(inputs)
     if music.exists():
@@ -582,6 +690,33 @@ def make_video(row, outdir, no_voice=False):
     return video
 
 
+
+def write_scripts(rows):
+    lines = []
+    for row in rows:
+        sc = make_script(row)
+        en, ar_full = fetch_hadith(row["collection"], row["api_number"])
+        lines.append("=" * 70)
+        lines.append(f"#{row['id']}  {COLLECTION_LABEL[row['collection']]} {row['ref_number']}   (narrator on end card: {row['narrator']} (RA))")
+        lines.append("=" * 70)
+        lines.append("ARABIC ON SCREEN:  " + (arabic_matn(ar_full) or "-"))
+        lines.append("")
+        lines.append("VOICE SAYS, IN ORDER:")
+        n = 1
+        for key in ("hook", "intro"):
+            if sc[key]:
+                lines.append(f"  {n}. {speech_text(sc[key])}"); n += 1
+        for c in sc["chunks"]:
+            lines.append(f"  {n}. {speech_text(c)}"); n += 1
+        lines.append(f"  {n}. {speech_text(sc['takeaway'])}"); n += 1
+        lines.append(f"  {n}. {speech_text(sc['ref'])}")
+        lines.append("")
+        lines.append("DATABASE ENGLISH (for checking): " + re.sub(r"\s+", " ", en)[:600])
+        lines.append("")
+    text = "\n".join(lines)
+    (ROOT / "scripts.txt").write_text(text, encoding="utf-8")
+    print(text)
+
 # ------------------------------------------------------------------ main
 def load_queue():
     with open(QUEUE, newline="", encoding="utf-8") as f:
@@ -594,6 +729,7 @@ def main():
     ap.add_argument("--id", type=int, help="make one specific queue id")
     ap.add_argument("--no-voice", action="store_true", help="silent test render")
     ap.add_argument("--dry", action="store_true", help="do not advance state.json")
+    ap.add_argument("--script", action="store_true", help="only print/write the scripts (no video)")
     a = ap.parse_args()
 
     for tool in ("ffmpeg",):
@@ -601,6 +737,9 @@ def main():
             sys.exit("ffmpeg is not installed. See README step 1.")
     ensure_fonts()
     rows = load_queue()
+    if a.script:
+        write_scripts([r for r in rows if not a.id or int(r["id"]) == a.id])
+        return
     state = json.loads(STATE.read_text()) if STATE.exists() else {"next": 0}
 
     if a.id:
