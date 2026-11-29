@@ -7,11 +7,12 @@ on:
 
 permissions:
   contents: write
+  models: read                # free AI helper (GitHub Models) for simplifying hadith
 
 jobs:
   make-videos:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -20,14 +21,23 @@ jobs:
           python-version: "3.12"
           cache: pip
 
+      - name: Cache the backup voice model
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: kokoro-model-v1
+
       - name: Install tools
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg libraqm0 libfribidi0
           pip install -r requirements.txt
 
-      - name: Make today's 3 videos
-        run: python generate.py --count 3
+      - name: Make today's 3 videos (whole Bukhari + Muslim, automatic)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+        run: python generate.py --auto --count 3
 
       - name: Save the videos (download from the run page)
         uses: actions/upload-artifact@v4
@@ -36,10 +46,10 @@ jobs:
           path: output/
           retention-days: 14
 
-      - name: Remember which hadith is next
+      - name: Remember progress + keep the audit log
         run: |
           git config user.name "hadith-bot"
           git config user.email "hadith-bot@users.noreply.github.com"
-          git add state.json
+          git add auto_state.json auto_log.jsonl state.json || true
           git commit -m "progress: next hadith" || echo "nothing to commit"
           git push
