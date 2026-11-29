@@ -45,9 +45,9 @@ QUEUE = ROOT / "queue.csv"
 # ------------------------------------------------------------------ settings
 CHANNEL_NAME = "Daily Hadith"          # <- change to your page name
 ENGINE = "edge"                        # "edge" (Microsoft free voices) or "kokoro" (offline). The other one is the backup.
-EDGE_VOICE = "hi-IN-MadhurNeural"      # the Hindi voice you chose (reads English + names well)
+EDGE_VOICE = "en-US-ChristopherNeural" # American, deep & commanding. Others: en-US-GuyNeural, en-US-AndrewMultilingualNeural, en-US-BrianMultilingualNeural
 EDGE_RATE = "+8%"                      # faster = more confident/energetic (was -5%)
-EDGE_PITCH = "-2Hz"
+EDGE_PITCH = "+0Hz"
 PEXELS_KEY_ENV = "PEXELS_API_KEY"      # optional free key -> real cinematic video backgrounds
 W, H, FPS = 1080, 1920, 30
 API = "https://raw.githubusercontent.com/fawazahmed0/hadith-api/1/editions"
@@ -142,6 +142,22 @@ def speech_text(s):
     s = s.replace(" " + PBUH, ", peace be upon him,").replace(PBUH, "peace be upon him")
     s = re.sub(r",\s*([:.,;!?])", r"\1", s)
     return re.sub(r",\s*$", "", s)
+
+
+# Spelling tweaks so American voices say Arabic words correctly (only the voice hears these; the screen is unchanged)
+RESPELL = [
+    (r"al-Bukhari", "al Bukhaaree"), (r"Bukhari", "Bukhaaree"), (r"Sahih", "Saheeh"),
+    (r"Qur'an", "Kuraan"), (r"Quran", "Kuraan"), (r"hadith", "hadeeth"),
+    (r"Aisha", "Aaeesha"), (r"sujood", "sujood"),
+]
+
+
+def edge_respell(text):
+    if EDGE_VOICE.startswith("hi-"):
+        return text
+    for pat, rep in RESPELL:
+        text = re.sub(r"(?<![\w'])" + pat + r"(?![\w'])", rep, text, flags=re.IGNORECASE)
+    return text
 
 
 def chunk_text(t, max_words=17):
@@ -511,14 +527,14 @@ def synth(text, work, name, no_voice):
         return silence(max(1.2, len(re.sub(r"\[\[RADI:\w+\]\]", "radiyallahu anhu", text).split()) / 2.7))
     fn = {"edge": synth_edge, "kokoro": synth_kokoro}
     try:
-        return fn[_cur_engine](_radi_text(text, _cur_engine), work, name)
+        return fn[_cur_engine](_radi_text(edge_respell(text) if _cur_engine == "edge" else text, _cur_engine), work, name)
     except Exception as e:  # noqa: BLE001
         if name != "hook":
             raise
         alt = "kokoro" if _cur_engine == "edge" else "edge"
         log(f"  {_cur_engine} voice failed ({str(e)[:120]}), using {alt} for this video")
         _cur_engine = alt
-        return fn[alt](_radi_text(text, alt), work, name)
+        return fn[alt](_radi_text(edge_respell(text) if alt == "edge" else text, alt), work, name)
 
 
 def make_script(row):
@@ -531,6 +547,12 @@ def make_script(row):
         takeaway="Remember this: " + row["takeaway"],
         ref=f"Source: {COLLECTION_LABEL[row['collection']]}, hadith number {vc.say_number(row['ref_number'])}. Follow for a new hadith, every day!",
     )
+
+
+def _end_punct(t):
+    """Every line must end with punctuation, otherwise one-take reading runs the lines together."""
+    t = t.rstrip()
+    return t if t and t[-1] in ".!?:;" else t + "."
 
 
 def segments_of(sc):
@@ -564,7 +586,7 @@ def synth_continuous(sc, work):
     """Natural one-take reading (no 'child reading line by line' feel). Returns (samples, T) or None."""
     import bisect
     segs = segments_of(sc)
-    parts = [speech_text(t) for _, t in segs]
+    parts = [_end_punct(edge_respell(speech_text(t))) for _, t in segs]
     full = " ".join(parts)
     starts, p = [], 0
     for t in parts:

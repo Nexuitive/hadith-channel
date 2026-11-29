@@ -1,5 +1,5 @@
 """
-Compares FREE voices using the NEW energetic delivery (one natural take, faster pace, studio processing).
+Compares FREE American voices (energetic one-take delivery + studio processing).
 Run: GitHub -> Actions -> "Voice samples" -> Run workflow -> download artifact "voice-samples".
 """
 import asyncio
@@ -11,22 +11,22 @@ import edge_tts
 OUT = pathlib.Path("voice-samples")
 OUT.mkdir(exist_ok=True)
 
+# Arabic words are respelled for the voice only (same as the video pipeline)
 TEXT = ("Who is truly strong? The Prophet, peace be upon him, said: "
         "The strong person is not the one who overpowers others. "
         "The strong person is the one who controls himself when he is angry. "
         "Remember this: Real strength is self-control. "
-        "Source: Sahih al-Bukhari, hadith number six, one, one, four. "
-        "Follow for a new hadith, every day!")
+        "Source: Saheeh al Bukhaaree, hadeeth number six, one, one, four. "
+        "Be gentle, O Aaeesha. Learn the Kuraan and teach it. "
+        "Follow for a new hadeeth, every day!")
 
 VOICES = [
-    "hi-IN-MadhurNeural",
-    "en-IN-PrabhatNeural",
     "en-US-ChristopherNeural",
+    "en-US-GuyNeural",
     "en-US-AndrewMultilingualNeural",
     "en-US-BrianMultilingualNeural",
-    "en-US-GuyNeural",
-    "en-GB-RyanNeural",
-    "en-AU-WilliamMultilingualNeural",
+    "en-US-AndrewNeural",
+    "en-US-EricNeural",
 ]
 
 MASTER = ("highpass=f=70,equalizer=f=110:t=q:w=1.0:g=3.5,equalizer=f=250:t=q:w=1.2:g=-1.5,"
@@ -38,9 +38,9 @@ MASTER = ("highpass=f=70,equalizer=f=110:t=q:w=1.0:g=3.5,equalizer=f=250:t=q:w=1
 async def main():
     for v in VOICES:
         raw = OUT / f"raw_{v}.mp3"
-        final = OUT / f"ENERGETIC__{v}.mp3"
+        final = OUT / f"AMERICAN__{v}.mp3"
         try:
-            await edge_tts.Communicate(TEXT, v, rate="+8%", pitch="-2Hz").save(str(raw))
+            await edge_tts.Communicate(TEXT, v, rate="+8%", pitch="+0Hz").save(str(raw))
             r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(raw), "-af", MASTER,
                                 "-ar", "44100", "-b:a", "160k", str(final)], capture_output=True, text=True)
             if r.returncode == 0:
