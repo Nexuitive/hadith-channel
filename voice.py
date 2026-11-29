@@ -24,7 +24,7 @@ MODEL_FILES = ("kokoro-v1.0.onnx", "voices-v1.0.bin")
 # deep / bold male voices: am_onyx (deep, strong), am_fenrir (powerful), bm_george (British, authoritative),
 # bm_lewis (British, calm-deep), am_michael (warm), bm_fable (storyteller)
 VOICE = "am_onyx"
-SPEED = 0.92          # 1.0 = normal. Lower = slower, heavier, more serious.
+SPEED = 1.0           # 1.0 = normal. Lower = slower, heavier, more serious.
 # -----------------------------------------------------------------------------------------
 
 # word  ->  IPA (Kokoro phoneme alphabet). Longest matches are applied first.
@@ -116,8 +116,9 @@ MASTER_FILTER = (
     "highpass=f=70,"
     "equalizer=f=110:t=q:w=1.0:g=3.5,"
     "equalizer=f=250:t=q:w=1.2:g=-1.5,"
-    "equalizer=f=3200:t=q:w=1.1:g=2.5,"
-    "acompressor=threshold=-21dB:ratio=3.5:attack=8:release=140:makeup=4,"
+    "equalizer=f=3200:t=q:w=1.1:g=3.5,"
+    "equalizer=f=9000:t=q:w=1.0:g=1.5,"
+    "acompressor=threshold=-23dB:ratio=4:attack=5:release=110:makeup=5,"
     "aecho=0.85:0.9:48|110:0.16|0.09,"
     "alimiter=limit=0.93,"
     "loudnorm=I=-14:TP=-1.5:LRA=7"

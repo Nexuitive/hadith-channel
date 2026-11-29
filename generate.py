@@ -46,8 +46,8 @@ QUEUE = ROOT / "queue.csv"
 CHANNEL_NAME = "Daily Hadith"          # <- change to your page name
 ENGINE = "edge"                        # "edge" (Microsoft free voices) or "kokoro" (offline). The other one is the backup.
 EDGE_VOICE = "hi-IN-MadhurNeural"      # the Hindi voice you chose (reads English + names well)
-EDGE_RATE = "-5%"
-EDGE_PITCH = "+0Hz"
+EDGE_RATE = "+8%"                      # faster = more confident/energetic (was -5%)
+EDGE_PITCH = "-2Hz"
 PEXELS_KEY_ENV = "PEXELS_API_KEY"      # optional free key -> real cinematic video backgrounds
 W, H, FPS = 1080, 1920, 30
 API = "https://raw.githubusercontent.com/fawazahmed0/hadith-api/1/editions"
@@ -528,9 +528,89 @@ def make_script(row):
         hook=row["hook"],
         intro=None if narrative else f"The Prophet {PBUH} said:",
         chunks=chunk_text(row["simple"]),
-        takeaway="The lesson: " + row["takeaway"],
-        ref=f"Reference: {COLLECTION_LABEL[row['collection']]}, hadith number {vc.say_number(row['ref_number'])}. Follow for a new hadith every day.",
+        takeaway="Remember this: " + row["takeaway"],
+        ref=f"Source: {COLLECTION_LABEL[row['collection']]}, hadith number {vc.say_number(row['ref_number'])}. Follow for a new hadith, every day!",
     )
+
+
+def segments_of(sc):
+    segs = [("hook", sc["hook"])]
+    if sc["intro"]:
+        segs.append(("intro", sc["intro"]))
+    for i, c in enumerate(sc["chunks"]):
+        segs.append((f"chunk{i}", c))
+    segs += [("takeaway", sc["takeaway"]), ("reference", sc["ref"])]
+    return segs
+
+
+async def _edge_stream(text, out_mp3):
+    """One single take; returns [(seconds, text), ...] boundary events from the server."""
+    import edge_tts
+    try:
+        comm = edge_tts.Communicate(text, EDGE_VOICE, rate=EDGE_RATE, pitch=EDGE_PITCH, boundary="WordBoundary")
+    except TypeError:
+        comm = edge_tts.Communicate(text, EDGE_VOICE, rate=EDGE_RATE, pitch=EDGE_PITCH)
+    events = []
+    with open(out_mp3, "wb") as f:
+        async for ch in comm.stream():
+            if ch["type"] == "audio":
+                f.write(ch["data"])
+            elif ch["type"] in ("WordBoundary", "SentenceBoundary"):
+                events.append((ch["offset"] / 1e7, ch["text"]))
+    return events
+
+
+def synth_continuous(sc, work):
+    """Natural one-take reading (no 'child reading line by line' feel). Returns (samples, T) or None."""
+    import bisect
+    segs = segments_of(sc)
+    parts = [speech_text(t) for _, t in segs]
+    full = " ".join(parts)
+    starts, p = [], 0
+    for t in parts:
+        starts.append(p)
+        p += len(t) + 1
+    mp3 = work / "all.mp3"
+    events = None
+    for i in range(3):
+        try:
+            events = asyncio.run(_edge_stream(full, mp3))
+            if mp3.exists() and mp3.stat().st_size > 1000 and events:
+                break
+        except Exception as e:  # noqa: BLE001
+            log("  one-take voice attempt failed:", str(e)[:120])
+        time.sleep(3 * (i + 1))
+    else:
+        return None
+    wav = work / "all.wav"
+    _to_44k(mp3, wav)
+    samples = wav_samples(wav)[0]
+    pos_t, cur = [], 0
+    for t, txt in events:
+        txt = txt.strip()
+        if not txt:
+            continue
+        k = full.find(txt, cur)
+        if k < 0:
+            continue
+        pos_t.append((k, t))
+        cur = k + len(txt)
+    if len(pos_t) < 2:
+        return None
+    ks = [k for k, _ in pos_t]
+    times = []
+    for st in starts:
+        j = bisect.bisect_left(ks, st)
+        if j >= len(pos_t):
+            return None
+        times.append(pos_t[j][1])
+    if any(b <= a for a, b in zip(times, times[1:])):
+        return None
+    dur = len(samples) / SR
+    T = {}
+    for i, (n, _) in enumerate(segs):
+        T[n] = (times[i], times[i + 1] if i + 1 < len(segs) else dur)
+    return samples, T
 
 
 # ------------------------------------------------------------------ one video
@@ -555,26 +635,38 @@ def make_video(row, outdir, no_voice=False):
     parts = dict(intro=sc["intro"], chunks=chunks)
 
     # 2) voice + timeline
-    pieces, t, T = [], 0.0, {}
+    T = {}
+    one_take = None
+    if not no_voice and ENGINE == "edge":
+        one_take = synth_continuous(sc, work)
+    if one_take:
+        samples, T0 = one_take
+        lead = 0.5
+        T = {k: (a + lead, b + lead) for k, (a, b) in T0.items()}
+        audio = np.concatenate([silence(lead), samples, silence(0.9)])
+        total = len(audio) / SR
+        log("  voice: one natural take")
+    else:
+        pieces, t = [], 0.0
 
-    def add(samples):
-        nonlocal t
-        pieces.append(samples)
-        t0 = t
-        t += len(samples) / SR
-        return t0, t
+        def add(samples):
+            nonlocal t
+            pieces.append(samples)
+            t0 = t
+            t += len(samples) / SR
+            return t0, t
 
-    add(silence(0.5))
-    T["hook"] = add(synth(sc["hook"], work, "hook", no_voice)); add(silence(0.55))
-    if sc["intro"]:
-        T["intro"] = add(synth(sc["intro"], work, "intro", no_voice)); add(silence(0.35))
-    for i, c in enumerate(chunks):
-        T[f"chunk{i}"] = add(synth(c, work, f"c{i}", no_voice)); add(silence(0.35))
-    add(silence(0.25))
-    T["takeaway"] = add(synth(sc["takeaway"], work, "take", no_voice)); add(silence(0.5))
-    T["reference"] = add(synth(sc["ref"], work, "ref", no_voice)); add(silence(0.9))
-    total = t
-    audio = np.concatenate(pieces)
+        add(silence(0.4))
+        T["hook"] = add(synth(sc["hook"], work, "hook", no_voice)); add(silence(0.3))
+        if sc["intro"]:
+            T["intro"] = add(synth(sc["intro"], work, "intro", no_voice)); add(silence(0.15))
+        for i, c in enumerate(chunks):
+            T[f"chunk{i}"] = add(synth(c, work, f"c{i}", no_voice)); add(silence(0.15))
+        add(silence(0.1))
+        T["takeaway"] = add(synth(sc["takeaway"], work, "take", no_voice)); add(silence(0.3))
+        T["reference"] = add(synth(sc["ref"], work, "ref", no_voice)); add(silence(0.8))
+        total = t
+        audio = np.concatenate(pieces)
     voice_wav = work / "voice.wav"
     with wave.open(str(voice_wav), "wb") as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR); w.writeframes(audio.tobytes())
