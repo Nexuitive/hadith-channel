@@ -338,10 +338,6 @@ def make_bg(theme):
     pat = pat.resize((W, H), Image.LANCZOS)
     img.alpha_composite(pat)
 
-    # double border frame
-    fd = ImageDraw.Draw(img)
-    fd.rounded_rectangle((34, 34, W - 34, H - 34), radius=40, outline=theme["accent"] + (150,), width=3)
-    fd.rounded_rectangle((52, 52, W - 52, H - 52), radius=30, outline=theme["accent"] + (70,), width=1)
     return img.convert("RGB")
 
 
@@ -382,73 +378,83 @@ def fetch_stock_bg(idx):
 
 
 # ------------------------------------------------------------------ layers
+# ---- platform safe zone (YouTube Shorts / Instagram Reels / Facebook Reels / TikTok-style app buttons) ----
+# Right side = like/comment/share buttons, bottom = title + caption + music, top = search / "Reels" bar.
+SAFE_L, SAFE_R = 70, 950          # everything important stays between these x values (right margin 130px)
+SAFE_TOP, SAFE_BOTTOM = 200, 1470  # ... and between these y values
+CX = (SAFE_L + SAFE_R) // 2        # centre of the safe area (510)
+
+
 def build_layers(row, theme, matn, parts):
-    """Returns dict of RGBA layers. parts = dict(chunks=[...], intro=str)."""
+    """Returns dict of RGBA layers. parts = dict(chunks=[...], intro=str). All text stays inside the safe zone."""
     acc, txt, arc = theme["accent"], theme["text"], theme["arabic"]
     coll = COLLECTION_LABEL[row["collection"]]
     L = {}
+    TW = SAFE_R - SAFE_L - 60          # usable text width inside a panel (820)
 
-    # brand (always visible)
+    # brand (always visible) - top, below the app's top bar
     b = new_layer()
-    f = load_font("Amiri-Bold.ttf", 58)
-    draw_block(b, [CHANNEL_NAME.upper()], f, 70, (60, 90, W - 60, 170), acc)
-    ornament(b, W // 2, 205, acc, 16)
-    f2 = load_font("Amiri-Regular.ttf", 38)
-    draw_block(b, [f"{coll}  \u2022  Hadith {row['ref_number']}"], f2, 50, (60, H - 150, W - 60, H - 90), tuple(int(c * 0.85) for c in txt), shadow=False)
+    draw_block(b, [CHANNEL_NAME.upper()], load_font("Amiri-Bold.ttf", 58), 70, (SAFE_L, SAFE_TOP, SAFE_R, SAFE_TOP + 80), acc)
+    ornament(b, CX, SAFE_TOP + 112, acc, 16)
+    draw_block(b, [f"{coll}  \u2022  Hadith {row['ref_number']}"], load_font("Amiri-Regular.ttf", 38), 50,
+               (SAFE_L, SAFE_TOP + 140, SAFE_R, SAFE_TOP + 190), tuple(int(c * 0.85) for c in txt), shadow=False)
     L["brand"] = b
 
-    # hook
+    # hook (centre of the screen)
     hk = new_layer()
-    font, lines, lh = fit_text(row["hook"], "Amiri-Bold.ttf", 880, 560, 118, 64)
-    ornament(hk, W // 2, 640, acc, 26)
-    draw_block(hk, lines, font, lh, (90, 700, W - 90, 1260), txt)
+    font, lines, lh = fit_text(row["hook"], "Amiri-Bold.ttf", TW, 480, 112, 64)
+    ornament(hk, CX, 650, acc, 26)
+    draw_block(hk, lines, font, lh, (SAFE_L + 30, 700, SAFE_R - 30, 1180), txt)
     L["hook"] = hk
 
-    # Arabic + narrator (stay on screen while the hadith is read)
+    # Arabic (stays on screen while the hadith is read)
     has_ar = bool(matn)
     if has_ar:
         ab = new_layer()
-        glass(ab, (60, 290, W - 60, 840), acc)
-        font, lines, lh = fit_text(matn, "Amiri-Regular.ttf", 880, 470, 92, 40, arabic=True)
-        draw_block(ab, lines, font, lh, (100, 310, W - 100, 820), arc, arabic=True)
+        glass(ab, (SAFE_L, 430, SAFE_R, 900), acc)
+        font, lines, lh = fit_text(matn, "Amiri-Regular.ttf", TW, 400, 90, 40, arabic=True)
+        draw_block(ab, lines, font, lh, (SAFE_L + 30, 445, SAFE_R - 30, 885), arc, arabic=True)
         L["arabic"] = ab
 
     # English area
-    ey0, ey1 = (920, 1580) if has_ar else (460, 1400)
-    def eng_layer(text, max_size=78, min_size=44):
+    ey0, ey1 = (940, SAFE_BOTTOM) if has_ar else (520, 1380)
+
+    def eng_layer(text, max_size=76, min_size=44):
         el = new_layer()
-        glass(el, (60, ey0, W - 60, ey1), acc)
-        font, lines, lh = fit_text(text, "Amiri-Regular.ttf", 860, (ey1 - ey0) - 90, max_size, min_size)
-        draw_block(el, lines, font, lh, (100, ey0 + 20, W - 100, ey1 - 20), txt)
+        glass(el, (SAFE_L, ey0, SAFE_R, ey1), acc)
+        font, lines, lh = fit_text(text, "Amiri-Regular.ttf", TW, (ey1 - ey0) - 80, max_size, min_size)
+        draw_block(el, lines, font, lh, (SAFE_L + 30, ey0 + 15, SAFE_R - 30, ey1 - 15), txt)
         return el
+
     if parts["intro"]:
         L["intro"] = eng_layer(parts["intro"], 70, 44)
     for i, c in enumerate(parts["chunks"]):
         L[f"chunk{i}"] = eng_layer(c)
 
     # takeaway (optional)
-    t = new_layer()
-    fl = load_font("Amiri-Bold.ttf", 54)
-    draw_block(t, ["KEY LESSON"], fl, 70, (60, 560, W - 60, 640), acc)
-    ornament(t, W // 2, 690, acc, 20)
-    glass(t, (60, 740, W - 60, 1260), acc)
-    font, lines, lh = fit_text(row["takeaway"], "Amiri-Bold.ttf", 860, 420, 92, 52)
-    draw_block(t, lines, font, lh, (100, 760, W - 100, 1240), txt)
     if row.get("takeaway"):
+        t = new_layer()
+        draw_block(t, ["KEY LESSON"], load_font("Amiri-Bold.ttf", 54), 70, (SAFE_L, 520, SAFE_R, 600), acc)
+        ornament(t, CX, 650, acc, 20)
+        glass(t, (SAFE_L, 700, SAFE_R, 1200), acc)
+        font, lines, lh = fit_text(row["takeaway"], "Amiri-Bold.ttf", TW, 400, 90, 52)
+        draw_block(t, lines, font, lh, (SAFE_L + 30, 715, SAFE_R - 30, 1185), txt)
         L["takeaway"] = t
 
     # reference + call to action
     r = new_layer()
-    glass(r, (60, 520, W - 60, 1400), acc)
-    fr = load_font("Amiri-Bold.ttf", 60)
-    draw_block(r, ["SOURCE"], load_font("Amiri-Regular.ttf", 46), 60, (60, 570, W - 60, 640), acc, shadow=False)
-    draw_block(r, [coll.upper()], fr, 80, (80, 660, W - 80, 760), txt)
-    draw_block(r, [f"Hadith No. {row['ref_number']}"], load_font("Amiri-Bold.ttf", 104), 120, (80, 780, W - 80, 920), acc)
-    draw_block(r, [f"Narrated by {row['narrator']} (RA)"], load_font("Amiri-Regular.ttf", 48), 64, (80, 940, W - 80, 1010), txt, shadow=False)
-    ornament(r, W // 2, 1085, acc, 20)
-    font, lines, lh = fit_text("Follow for a new authentic hadith every day", "Amiri-Bold.ttf", 820, 200, 62, 40)
-    draw_block(r, lines, font, lh, (100, 1120, W - 100, 1310), txt)
-    draw_block(r, ["Like  \u2022  Share  \u2022  Save"], load_font("Amiri-Regular.ttf", 44), 60, (80, 1320, W - 80, 1380), acc, shadow=False)
+    glass(r, (SAFE_L, 450, SAFE_R, 1390), acc)
+    draw_block(r, ["SOURCE"], load_font("Amiri-Regular.ttf", 46), 60, (SAFE_L, 505, SAFE_R, 575), acc, shadow=False)
+    font, lines, lh = fit_text(coll.upper(), "Amiri-Bold.ttf", TW, 100, 60, 40)
+    draw_block(r, lines, font, lh, (SAFE_L + 30, 590, SAFE_R - 30, 690), txt)
+    font, lines, lh = fit_text(f"Hadith No. {row['ref_number']}", "Amiri-Bold.ttf", TW, 130, 100, 56)
+    draw_block(r, lines, font, lh, (SAFE_L + 30, 710, SAFE_R - 30, 850), acc)
+    font, lines, lh = fit_text(f"Narrated by {row['narrator']} (RA)", "Amiri-Regular.ttf", TW, 70, 46, 30)
+    draw_block(r, lines, font, lh, (SAFE_L + 30, 870, SAFE_R - 30, 945), txt, shadow=False)
+    ornament(r, CX, 1015, acc, 20)
+    font, lines, lh = fit_text("Follow for a new authentic hadith every day", "Amiri-Bold.ttf", TW, 200, 60, 40)
+    draw_block(r, lines, font, lh, (SAFE_L + 30, 1060, SAFE_R - 30, 1250), txt)
+    draw_block(r, ["Like  \u2022  Share  \u2022  Save"], load_font("Amiri-Regular.ttf", 44), 60, (SAFE_L, 1275, SAFE_R, 1345), acc, shadow=False)
     L["reference"] = r
     return L
 
@@ -729,11 +735,6 @@ def make_video(row, outdir, no_voice=False):
         vis.append(("takeaway", T["takeaway"][0] - 0.15, T["takeaway"][1] + 0.5))
     vis.append(("reference", T["reference"][0] - 0.15, total))
 
-    # bar (progress)
-    bar = Image.new("RGBA", (W, 12), theme["accent"] + (255,))
-    bar_path = work / "bar.png"
-    bar.save(bar_path)
-
     glow = ",eq=brightness='0.03*sin(2*PI*t/6)':eval=frame" if EFFECTS else ""
     stock = fetch_stock_bg(idx)
     if stock:
@@ -789,10 +790,7 @@ def make_video(row, outdir, no_voice=False):
         add_fx()
     for name, s0, e0 in [v for v in vis if v[0] != "shade"]:
         add_layer(name, s0, e0)
-    inputs.append(str(bar_path))
-    n += 1
-    filt.append(f"[{n}:v]format=rgba[Lb]")
-    filt.append(f"[{prev}][Lb]overlay=x='-w+w*t/{total:.2f}':y={H - 14}:format=auto[vout]")
+    filt.append(f"[{prev}]format=yuv420p[vout]")
 
     sfx_times = [T["hook"][0], first, T["reference"][0]] + ([T["takeaway"][0]] if "takeaway" in T else [])
     final_audio = fx.mix_audio(voice_wav, total, sfx_times, work / "final_audio.wav",
